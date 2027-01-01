@@ -526,3 +526,63 @@ async def test_multimodel_enter_opens_matching_model_and_format_traces(
         assert "TRACE_MODEL_B_REMOTE" not in body_hf
         await pilot.press("escape")
         await pilot.pause()
+
+
+@pytest.mark.asyncio
+async def test_speed_configurations_are_visible_on_screen(
+    tmp_path, fake_catalog, fake_hardware
+):
+    results_dir = tmp_path / "results"
+    for run_id, factor in (("12-21-100000", 1.0), ("12-21-110000", 2.0)):
+        rdir = results_dir / run_id
+        rdir.mkdir(parents=True)
+        common = {"model_short": "m", "format": "hf", "status": "completed"}
+        models = [
+            {
+                **common,
+                "benchmark_type": "serving",
+                "batch_size": batch,
+                "output_throughput": tok_s * factor,
+            }
+            for batch, tok_s in ((1, 100.0), (32, 1500.0))
+        ]
+        models.append(
+            {
+                **common,
+                "benchmark_type": "throughput",
+                "batch_size": "N/A",
+                "input_length": 128,
+                "output_length": 512,
+                "output_tokens_per_second": 5000.0 * factor,
+            }
+        )
+        (rdir / "summary.json").write_text(
+            json.dumps({"models": models}), encoding="utf-8"
+        )
+    labels = [
+        "serving:throughput (batch 1)",
+        "serving:throughput (batch 32)",
+        "throughput:throughput (in128 / out512)",
+    ]
+
+    app = GbenchTuiApp(
+        results_dir=results_dir,
+        config_dir=tmp_path / "cfg",
+        catalog=fake_catalog,
+        hardware=fake_hardware,
+    )
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause(0.2)
+        preview = str(app.query_one("#dash-run-preview", Static).render())
+        for config in ("(batch 1)", "(batch 32)", "(in128 / out512)"):
+            assert config in preview
+
+        await pilot.press("4")
+        await pilot.pause()
+        table = app.query_one("#res-scores-table", DataTable)
+        assert [str(c) for c in table.get_column_at(0)] == labels
+
+        pane = app.query_one("#results-pane", ResultsPane)
+        pane.compare_pair("12-21-100000", "12-21-110000")
+        await pilot.pause(0.2)
+        assert [str(c) for c in table.get_column_at(0)] == labels

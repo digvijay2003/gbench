@@ -331,6 +331,153 @@ def test_scan_runs_parses_serving_metrics_and_normalizes_modes(tmp_path):
         pass
 
 
+def _perf_record(btype: str, **fields) -> dict:
+    return {
+        "benchmark_type": btype,
+        "model_short": "m",
+        "format": "hf",
+        "status": "completed",
+        **fields,
+    }
+
+
+def _serving(batch, tok_s: float, ttft: float, **fields) -> dict:
+    return _perf_record(
+        **{"btype": "serving", **fields},
+        batch_size=batch,
+        output_throughput_mean=tok_s,
+        output_token_throughput=tok_s,
+        median_ttft_ms=ttft,
+    )
+
+
+def _throughput(tok_s: float, length=128, **fields) -> dict:
+    return _perf_record(
+        **{"btype": "throughput", **fields},
+        batch_size="N/A",
+        input_length=length,
+        output_length=512,
+        output_tokens_per_second_mean=tok_s,
+    )
+
+
+def _compare_perf(root: Path, first: list, second: list) -> dict:
+    for name, models in (("run-1", first), ("run-2", second)):
+        _write_run(root, name, {"models": models})
+    runs = sorted(scan_runs(root), key=lambda r: r.run_id)
+    rows = compare_runs(runs)
+    by_label = {row.label: row.delta for row in rows}
+    assert len(by_label) == len(rows)
+    return by_label
+
+
+def test_serving_runs_are_compared_batch_by_batch(tmp_path):
+    """Only the last batch size was compared, and the others were dropped."""
+    first = [_serving(1, 100.0, 50.0), _serving(8, 700.0, 80.0),
+             _serving(32, 1500.0, 300.0)]
+    # Listed in another order, without batch 8 and with a new batch size.
+    second = [_serving(64, 1900.0, 700.0), _serving(32, 1600.0, 290.0),
+              _serving(1, 50.0, 100.0)]
+    assert _compare_perf(tmp_path, first, second) == {
+        "serving:throughput (batch 1)": -50.0,
+        "serving:ttft_p50 (batch 1)": 50.0,
+        "serving:throughput (batch 8)": None,
+        "serving:ttft_p50 (batch 8)": None,
+        "serving:throughput (batch 32)": 100.0,
+        "serving:ttft_p50 (batch 32)": -10.0,
+        "serving:throughput (batch 64)": None,
+        "serving:ttft_p50 (batch 64)": None,
+    }
+
+
+def test_offline_throughput_is_shown_length_by_length(tmp_path):
+    first = [_throughput(5000.0), _throughput(900.0, 8192)]
+    second = [_throughput(2500.0), _throughput(950.0, 8192)]
+    assert _compare_perf(tmp_path, first, second) == {
+        "throughput:throughput (in128 / out512)": -2500.0,
+        "throughput:throughput (in8192 / out512)": 50.0,
+    }
+    run = scan_runs(tmp_path)[0]
+    assert {s.metric_label for s in run.scores} == {"tok/s"}
+    assert run.mode == "perf"
+
+
+def test_one_iteration_throughput_has_no_mean_field(tmp_path):
+    record = _throughput(0.0)
+    del record["output_tokens_per_second_mean"]
+    record["output_tokens_per_second"] = 42.0
+    _write_run(tmp_path, "run-1", {"models": [record]})
+    [score] = scan_runs(tmp_path)[0].scores
+    assert (score.score, score.config) == (42.0, "in128 / out512")
+
+
+def test_multimodal_and_campaign_results_keep_their_own_rows(tmp_path):
+    """A multimodal length is the nominal one: the measured one can differ."""
+    image = {"btype": "throughput_multimodal", "input_length_nominal": 128}
+    first = [
+        _serving(1, 10.0, 5.0, campaign="mixed"),
+        _serving(1, 20.0, 6.0, campaign="mixed", btype="serving_multimodal"),
+        _throughput(30.0, campaign="mixed"),
+        _throughput(40.0, 1152, campaign="mixed", **image),
+    ]
+    second = [
+        _serving(1, 11.0, 5.0, campaign="mixed"),
+        _serving(1, 22.0, 6.0, campaign="mixed", btype="serving_multimodal"),
+        _throughput(33.0, campaign="mixed"),
+        _throughput(44.0, 1160, campaign="mixed", **image),
+    ]
+    deltas = _compare_perf(tmp_path, first, second)
+    assert {k: v for k, v in deltas.items() if "ttft" not in k} == {
+        "mixed:throughput (batch 1)": 1.0,
+        "mixed serving_multimodal:throughput (batch 1)": 2.0,
+        "mixed throughput:throughput (in128 / out512)": 3.0,
+        "mixed throughput_multimodal:throughput (in128 / out512)": 4.0,
+    }
+
+
+def test_averaged_serving_latencies_are_read(tmp_path):
+    """Serving without raw samples saves the latencies as *_mean only."""
+    record = _serving(1, 10.0, 0.0)
+    del record["median_ttft_ms"]
+    record.update(median_ttft_ms_mean=51.0, median_tpot_ms_mean=7.0)
+    _write_run(tmp_path, "run-1", {"models": [record]})
+    scores = {s.suite: s.score for s in scan_runs(tmp_path)[0].scores}
+    assert scores == {
+        "serving:throughput": 10.0,
+        "serving:ttft_p50": 51.0,
+        "serving:tpot_p50": 7.0,
+    }
+
+
+def test_speed_results_are_labelled_in_markdown_and_not_rerun_as_evals(
+    tmp_path,
+):
+    from gbench.tui.data import (
+        format_compare_markdown,
+        format_run_markdown,
+        spec_dict_from_run,
+    )
+
+    evals = {
+        "benchmark_type": "eval", "eval_name": "gsm8k", "model_short": "m",
+        "format": "hf", "status": "success", "accuracy": 80.0,
+    }
+    models = [evals, _serving(8, 700.0, 80.0), _throughput(5000.0)]
+    for name in ("run-1", "run-2"):
+        _write_run(
+            tmp_path, name, {"models": models}, metadata={"mode": "evals"}
+        )
+    runs = scan_runs(tmp_path)
+    labels = ("| `gsm8k` |", "| `serving:throughput (batch 8)` |",
+              "| `throughput:throughput (in128 / out512)` |")
+    for text in (
+        format_run_markdown(runs[0]),
+        format_compare_markdown(runs, compare_runs(runs)),
+    ):
+        assert all(label in text for label in labels)
+    assert spec_dict_from_run(runs[0])["evals"] == ["gsm8k"]
+
+
 def test_parse_preflight_output_guidance_and_docker_builds(
     tmp_path: Path,
 ) -> None:

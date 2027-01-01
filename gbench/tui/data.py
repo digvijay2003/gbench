@@ -184,6 +184,10 @@ def _apply_suite_metric(
     return score
 
 
+def _row_label(suite: str, config: str) -> str:
+    return f"{suite} ({config})" if config else suite
+
+
 @dataclass
 class SuiteScore:
     """Single suite or benchmark score extracted from a gbench run."""
@@ -200,6 +204,13 @@ class SuiteScore:
     correct: Optional[int] = None
     duration_s: Optional[float] = None
     error: Optional[str] = None
+    #: The speed configuration measured: "batch 8" or "in128 / out512".
+    config: str = ""
+
+    @property
+    def label(self) -> str:
+        """The suite, with its configuration when it has one."""
+        return _row_label(self.suite, self.config)
 
 
 @dataclass
@@ -233,6 +244,12 @@ class ComparisonRow:
     model: str = ""
     format: str = ""
     lower_is_better: bool = False
+    config: str = ""
+
+    @property
+    def label(self) -> str:
+        """The suite, with its configuration when it has one."""
+        return _row_label(self.suite, self.config)
 
 
 @dataclass
@@ -348,6 +365,40 @@ def _scores_from_csv(csv_path: Path) -> List[SuiteScore]:
     return rows
 
 
+_THROUGHPUT_TYPES = ("throughput", "throughput_multimodal")
+_PERF_TYPES = (
+    "serving",
+    "serving_multimodal",
+    "performance",
+    *_THROUGHPUT_TYPES,
+)
+
+
+def _perf_config(entry: Mapping[str, Any], btype: str) -> str:
+    """What sets this result apart from others of its type, as in Web Compare:
+    serving varies by batch size, offline throughput by its lengths."""
+    if btype in _THROUGHPUT_TYPES:
+        # A multimodal run also records the input length it measured.
+        in_len = entry.get("input_length_nominal", entry.get("input_length"))
+        out_len = entry.get("output_length")
+        if in_len is None and out_len is None:
+            return ""
+        return f"in{in_len or '-'} / out{out_len or '-'}"
+    batch = entry.get("batch_size")
+    return "" if batch in (None, "", "N/A") else f"batch {batch}"
+
+
+def _first_float(
+    entry: Mapping[str, Any], fields: Sequence[str]
+) -> Optional[float]:
+    """The first of `fields` that holds a number."""
+    for name in fields:
+        value = _to_float(entry.get(name))
+        if value is not None:
+            return value
+    return None
+
+
 def _scores_from_summary(summary: Dict[str, Any]) -> List[SuiteScore]:
     scores: List[SuiteScore] = []
     for entry in summary.get("models") or []:
@@ -396,18 +447,32 @@ def _scores_from_summary(summary: Dict[str, Any]) -> List[SuiteScore]:
                 )
             )
         elif (
-            btype in ("serving", "throughput", "performance")
+            btype in _PERF_TYPES
             or "output_throughput" in entry
             or "throughput_tok_s" in entry
             or "ttft_p50_ms" in entry
             or "mean_ttft_ms" in entry
         ):
-            prefix = str(entry.get("campaign") or btype or "serving")
+            prefix = btype or "serving"
+            if entry.get("campaign"):
+                # One campaign can run several benchmark types.
+                prefix = (
+                    str(entry["campaign"])
+                    if prefix == "serving"
+                    else f"{entry['campaign']} {prefix}"
+                )
+            config = _perf_config(entry, btype)
             status = str(entry.get("status") or "success")
-            tps = _to_float(
-                entry.get("output_throughput")
-                or entry.get("output_token_throughput")
-                or entry.get("throughput_tok_s")
+            tps = _first_float(
+                entry,
+                (
+                    "output_throughput_mean",
+                    "output_throughput",
+                    "output_token_throughput",
+                    "throughput_tok_s",
+                    "output_tokens_per_second_mean",
+                    "output_tokens_per_second",
+                ),
             )
             if tps is not None:
                 scores.append(
@@ -419,27 +484,34 @@ def _scores_from_summary(summary: Dict[str, Any]) -> List[SuiteScore]:
                         status=status,
                         score=tps,
                         metric_label="tok/s",
+                        config=config,
                     )
                 )
             for key_name, field_names in (
                 (
                     "ttft_p50",
-                    ("ttft_p50_ms", "median_ttft_ms", "mean_ttft_ms"),
+                    (
+                        "ttft_p50_ms",
+                        "median_ttft_ms",
+                        "median_ttft_ms_mean",
+                        "mean_ttft_ms",
+                    ),
                 ),
                 (
                     "tpot_p50",
-                    ("tpot_p50_ms", "median_tpot_ms", "mean_tpot_ms"),
+                    (
+                        "tpot_p50_ms",
+                        "median_tpot_ms",
+                        "median_tpot_ms_mean",
+                        "mean_tpot_ms",
+                    ),
                 ),
                 (
                     "e2el_p50",
                     ("e2el_p50_ms", "median_e2el_ms", "mean_e2el_ms"),
                 ),
             ):
-                val = None
-                for fname in field_names:
-                    val = _to_float(entry.get(fname))
-                    if val is not None:
-                        break
+                val = _first_float(entry, field_names)
                 if val is not None:
                     scores.append(
                         SuiteScore(
@@ -450,6 +522,7 @@ def _scores_from_summary(summary: Dict[str, Any]) -> List[SuiteScore]:
                             status=status,
                             score=val,
                             metric_label="ms",
+                            config=config,
                         )
                     )
 
@@ -786,40 +859,50 @@ def compare_runs(runs: Sequence[RunRecord]) -> List[ComparisonRow]:
 
     When a suite appears more than once within any single run (multi-model or
     multi-format runs), rows are keyed by `(suite, model, format, metric)` so
-    earlier models are never overwritten.
+    earlier models are never overwritten. Speed results are also keyed by their
+    configuration, so each batch size or length pair keeps its own row.
     """
     if not runs:
         return []
 
-    ambiguous_suites: set[Tuple[str, str]] = set()
+    ambiguous_suites: set[Tuple[str, str, str]] = set()
     for run in runs:
-        counts: Dict[Tuple[str, str], int] = {}
+        counts: Dict[Tuple[str, str, str], int] = {}
         for item in run.scores:
-            sk = (item.suite.lower(), item.metric_label)
+            sk = (item.suite.lower(), item.metric_label, item.config)
             counts[sk] = counts.get(sk, 0) + 1
             if counts[sk] > 1:
                 ambiguous_suites.add(sk)
 
-    order: List[Tuple[str, str, str, str]] = []
-    pillars: Dict[Tuple[str, str, str, str], str] = {}
-    lower_flags: Dict[Tuple[str, str, str, str], bool] = {}
+    order: List[Tuple[str, str, str, str, str]] = []
+    pillars: Dict[Tuple[str, str, str, str, str], str] = {}
+    lower_flags: Dict[Tuple[str, str, str, str, str], bool] = {}
     per_key_scores: Dict[
-        Tuple[str, str, str, str], Dict[str, Optional[float]]
+        Tuple[str, str, str, str, str], Dict[str, Optional[float]]
     ] = {}
-    per_key_statuses: Dict[Tuple[str, str, str, str], Dict[str, str]] = {}
+    per_key_statuses: Dict[
+        Tuple[str, str, str, str, str], Dict[str, str]
+    ] = {}
 
     for run in runs:
         for item in run.scores:
-            sk = (item.suite.lower(), item.metric_label)
+            sk = (item.suite.lower(), item.metric_label, item.config)
             if sk in ambiguous_suites:
-                key: Tuple[str, str, str, str] = (
+                key: Tuple[str, str, str, str, str] = (
                     item.suite.lower(),
                     item.model,
                     item.format,
                     item.metric_label,
+                    item.config,
                 )
             else:
-                key = (item.suite.lower(), "", "", item.metric_label)
+                key = (
+                    item.suite.lower(),
+                    "",
+                    "",
+                    item.metric_label,
+                    item.config,
+                )
             if key not in per_key_scores:
                 order.append(key)
                 pillars[key] = item.pillar
@@ -835,7 +918,7 @@ def compare_runs(runs: Sequence[RunRecord]) -> List[ComparisonRow]:
 
     rows: List[ComparisonRow] = []
     for key in order:
-        suite_key, model_key, fmt_key, metric_label = key
+        suite_key, model_key, fmt_key, metric_label, config = key
         scores_map = {
             r.run_id: per_key_scores[key].get(r.run_id) for r in runs
         }
@@ -859,6 +942,7 @@ def compare_runs(runs: Sequence[RunRecord]) -> List[ComparisonRow]:
                 model=model_key,
                 format=fmt_key,
                 lower_is_better=lower_flags[key],
+                config=config,
             )
         )
     return rows
@@ -1200,7 +1284,7 @@ def spec_dict_from_run(run: RunRecord) -> Dict[str, Any]:
         suites = [
             s.suite
             for s in run.scores
-            if s.suite and not s.suite.startswith("serving:")
+            if s.suite and s.pillar != "PERFORMANCE"
         ]
         if suites:
             out["evals"] = list(dict.fromkeys(suites))
@@ -1237,7 +1321,7 @@ def format_run_markdown(run: RunRecord) -> str:
         )
         dur = f"{item.duration_s:.1f}" if item.duration_s is not None else "-"
         lines.append(
-            f"| `{item.suite}` | {item.model or '-'} | {score_s} | "
+            f"| `{item.label}` | {item.model or '-'} | {score_s} | "
             f"{qn} | {item.status} | {dur} |"
         )
     return "\n".join(lines) + "\n"
@@ -1274,7 +1358,7 @@ def format_compare_markdown(
         "| " + " | ".join(align) + " |",
     ]
     for row in rows:
-        cells = [f"`{row.suite}`"]
+        cells = [f"`{row.label}`"]
         if has_models:
             m_label = (
                 f"{row.model} ({row.format})"

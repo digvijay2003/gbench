@@ -329,7 +329,7 @@ class ResultsPane(Widget):
                     )
                     for r in chosen
                 ]
-                cells: list[object] = [row.suite]
+                cells: list[object] = [row.label]
                 if has_models:
                     m_txt = (
                         f"{row.model} ({row.format})"
@@ -403,7 +403,7 @@ class ResultsPane(Widget):
                 (item.suite.lower(), item.metric_label)
             )
             scores_table.add_row(
-                item.suite,
+                item.label,
                 item.model or "-",
                 metric_cell(
                     item.score,
@@ -597,7 +597,7 @@ class ResultsPane(Widget):
         )
         summary_lines = [
             f"Run:    {run.run_id} ({run.mode})",
-            f"Suite:  {item.suite} · Model: {model_desc}",
+            f"Suite:  {item.label} · Model: {model_desc}",
             f"Status: {item.status} · Score: {item.score} {item.metric_label}",
         ]
         if item.error:
