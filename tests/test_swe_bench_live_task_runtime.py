@@ -192,7 +192,8 @@ def test_a_background_job_then_a_command(runtimes, monkeypatch, tmp_path):
         f"for _ in $(seq 1 100); do [ -s {bg_out} ] && break; "
         f"sleep 0.05; done; cat {bg_out}",
     )
-    assert obs.output.strip().endswith("bg")
+    # An interactive bash may report the finished job after the output.
+    assert "bg" in obs.output.splitlines()
 
 
 def test_an_unterminated_heredoc_ends_at_the_end_of_the_command(runtimes, monkeypatch,
