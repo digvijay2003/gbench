@@ -412,6 +412,49 @@ def test_multiple_choice_still_reads_a_stated_choice(reply, letter):
         assert got is (gold == letter), (gold, reply)
 
 
+@_pytest.mark.parametrize("eval_type", ["multiple_choice", "mc", "letter"])
+@_pytest.mark.parametrize("gold", [
+    "B", "b", "(B)", "(b)", "[B]", "B.", "B)", "B:", "(B).", "**B**", "**(B)**", "**B.**"])
+def test_a_multiple_choice_gold_may_wrap_its_letter(gold, eval_type, tmp_path, caplog):
+    """BIG-Bench Hard writes its targets as (B); every reply to such a row was wrong."""
+    path = tmp_path / "wrapped.jsonl"
+    path.write_text(json.dumps({"prompt": "(A) Venus (B) Mars", "gold": gold,
+                                "eval_type": eval_type}) + "\n", encoding="utf-8")
+    with caplog.at_level("WARNING"):
+        [(_, row, _)] = _CJ._load_custom_jsonl_samples(path)
+    assert not caplog.records
+    for reply in ("B", "(B)", "The answer is B.", r"\boxed{B}", "B. Mars"):
+        assert _CJ._eval_custom_jsonl(reply, row) is True, reply
+    for reply in ("A", "The answer is (C).", "B is tempting, but the answer is A.", "Mars"):
+        assert _CJ._eval_custom_jsonl(reply, row) is False, reply
+
+
+def test_a_multiple_choice_gold_that_is_not_a_letter_is_named_at_load(tmp_path, caplog):
+    golds = ["B", "K", "(C)", 1, "Option B", "AB", "B, C", None, "", "Mars", "\u0131"]
+    path = tmp_path / "golds.jsonl"
+    path.write_text("".join(
+        json.dumps({"prompt": "Which?", "gold": gold, "eval_type": "multiple_choice"}) + "\n"
+        for gold in golds), encoding="utf-8")
+    with caplog.at_level("WARNING"):
+        samples = _CJ._load_custom_jsonl_samples(path)
+    assert len(samples) == len(golds)
+    [record] = caplog.records
+    assert record.getMessage().split("; ")[1] == "line(s) 2, 4, 5, 6, 7, 10, 11"
+    for _, row, _ in samples:
+        if row["gold"] not in ("B", "(C)"):
+            assert _CJ._eval_custom_jsonl("The answer is B.", row) is False, row
+
+
+def test_a_contains_gold_keeps_the_wrapping_of_its_letter(tmp_path, caplog):
+    assert _CJ._eval_custom_jsonl("Answer: (B)", _row("(B)", "contains")) is True
+    assert _CJ._eval_custom_jsonl("The answer is B", _row("(B)", "contains")) is False
+    path = tmp_path / "contains.jsonl"
+    path.write_text('{"prompt": "Which?", "gold": "Option B"}\n', encoding="utf-8")
+    with caplog.at_level("WARNING"):
+        _CJ._load_custom_jsonl_samples(path)
+    assert not caplog.records
+
+
 # --------------------------------------------------------------------------- #
 # numeric: the stated final answer, and a tolerance                           #
 # --------------------------------------------------------------------------- #

@@ -39,6 +39,7 @@ def _load_custom_jsonl_samples(
 
     samples = []
     text_golds = []
+    not_letters = []
     # utf-8-sig drops the byte order mark some Windows tools write; json.loads rejects one.
     with open(path, "r", encoding="utf-8-sig") as f:
         for idx, line in enumerate(f):
@@ -81,6 +82,9 @@ def _load_custom_jsonl_samples(
             if (eval_type == "numeric" and gold_str
                     and _numeric_gold(gold_str)[0] is None):
                 text_golds.append(idx + 1)
+            if (eval_type in ("multiple_choice",) + _MC_ALIASES and gold_str
+                    and _mc_gold(gold_str) is None):
+                not_letters.append(idx + 1)
             options = _numeric_options(
                 item, eval_type, gold_str, f"{path.name} line {idx + 1}")
             category = str(item.get("category") or item.get("domain") or "default")
@@ -104,6 +108,11 @@ def _load_custom_jsonl_samples(
             f"custom_jsonl: {path.name} has numeric rows whose gold is not one "
             "number, matched as text instead; line(s) "
             f"{', '.join(map(str, text_golds))}")
+    if not_letters:
+        logger.warning(
+            f"custom_jsonl: {path.name} has multiple_choice rows whose gold is "
+            "not one letter A-J, so every reply is scored as incorrect; line(s) "
+            f"{', '.join(map(str, not_letters))}")
     logger.info(f"Loaded {len(samples)} custom evaluation samples from {path.name}")
     return samples
 
@@ -319,6 +328,16 @@ def _contains_match(resp: str, gold_str: str) -> bool:
                      re.IGNORECASE) is not None
 
 
+#: The letter of a `multiple_choice` gold, bare or wrapped: B, (B), [B], B., B), **B**.
+_MC_GOLD_RE = re.compile(r"\*{0,2}[(\[]?([A-Ja-j])[)\]]?[.:]?\*{0,2}")
+
+
+def _mc_gold(gold_str: str) -> Optional[str]:
+    """The option letter a `multiple_choice` gold stands for, or None."""
+    m = _MC_GOLD_RE.fullmatch(gold_str)
+    return m[1] if m else None
+
+
 def _mc_match(resp: str, gold_str: str) -> bool:
     if not (len(gold_str) == 1 and gold_str.isalpha()):
         return False
@@ -357,7 +376,8 @@ def _eval_custom_jsonl(response_text: str, gold_answer: Any) -> bool:
             return _final_match(resp, gold_str, tolerance)
         return _numeric_match(resp, gold_str, tolerance)
     if eval_type in ("multiple_choice",) + _MC_ALIASES:
-        return _mc_match(resp, gold_str)
+        letter = _mc_gold(gold_str)
+        return letter is not None and _mc_match(resp, letter)
 
     # Default `contains`: exact, then the gold as a whole token, then the type-appropriate check.
     if resp.lower() == gold_str.lower() or _contains_match(resp, gold_str):
