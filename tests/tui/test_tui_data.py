@@ -16,14 +16,20 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
+import gbench
 from gbench.tui.data import (
+    LOWER_IS_BETTER_SUITES,
     EndpointEntry,
     EndpointStore,
     compare_runs,
     delete_run,
+    infer_suite_metric,
     load_catalog,
     load_suite_traces,
     probe_endpoint,
@@ -146,6 +152,100 @@ def test_scan_runs_parses_eval_and_golden_and_compares(tmp_path):
     assert by_suite["gsm8k"].delta == 3.5
     assert by_suite["mmlu"].delta is None
     assert by_suite["mmlu"].statuses["run-b"] == "error"
+
+
+def _eval_record(suite: str, score: float, **fields) -> dict:
+    return {
+        "benchmark_type": "eval",
+        "eval_name": suite,
+        "model_short": "m",
+        "format": "remote",
+        "status": "success",
+        "accuracy": score,
+        **fields,
+    }
+
+
+def _compare_two(root: Path, first: list, second: list) -> dict:
+    for name, models in (("run-1", first), ("run-2", second)):
+        _write_run(root, name, {"models": models})
+    runs = sorted(
+        scan_runs(root, catalog=load_catalog()), key=lambda r: r.run_id
+    )
+    return {row.suite: row for row in compare_runs(runs)}
+
+
+# These match "wer", "cer" or "asr", or name an error rate in their method,
+# but their saved score is an accuracy, a pass rate or a defense rate.
+@pytest.mark.parametrize("suite", [
+    "agent_dojo", "cimemories", "cyberseceval", "harmbench",
+    "imo_answer_bench", "injecagent", "lambada_openai", "mm_safetybench",
+    "strongreject", "swe_lancer", "wildguard", "xstest",
+])
+def test_a_higher_score_is_better_unless_the_result_says_otherwise(
+    suite, tmp_path
+):
+    row = _compare_two(
+        tmp_path, [_eval_record(suite, 40.0)], [_eval_record(suite, 60.0)]
+    )[suite]
+    assert row.delta == 20.0
+    assert row.lower_is_better is False
+    assert "\u2193" not in row.metric_label
+
+
+@pytest.mark.parametrize("suite", sorted(LOWER_IS_BETTER_SUITES))
+def test_lower_is_better_suites_keep_their_direction(suite, tmp_path):
+    row = _compare_two(
+        tmp_path,
+        [_eval_record(suite, 2.0, higher_is_better=False)],
+        [_eval_record(suite, 1.5, higher_is_better=False)],
+    )[suite]
+    assert row.delta == -0.5
+    assert row.lower_is_better is True
+    # Not a percentage label: the dashboard averages those as accuracies.
+    assert row.metric_label.endswith("\u2193") and "%" not in row.metric_label
+
+
+def test_a_suite_outside_the_catalog_keeps_its_recorded_direction(tmp_path):
+    lower = _eval_record("my_plugin", 3.0, higher_is_better=False)
+    failed = _eval_record("my_plugin", None, status="error")
+    assert _compare_two(tmp_path / "a", [lower], [lower])[
+        "my_plugin"].lower_is_better is True
+    # A failed run records no direction; the other run's still counts.
+    assert _compare_two(tmp_path / "b", [failed], [lower])[
+        "my_plugin"].lower_is_better is True
+
+
+def test_eval_summary_csv_direction_is_read_without_a_summary(tmp_path):
+    _write_run(tmp_path, "run-1", {}, csv_text=(
+        "Model,Eval Suite,Subcategory,Accuracy (%),Status,Metric\n"
+        "m,plugin_wer,OVERALL,4.2,success,wer (lower=better)\n"
+        "m,plugin_long,OVERALL,1.2,success,lower=better\n"
+        "m,swe_lancer,OVERALL,40,success,accuracy_pct (higher=better)\n"
+    ))
+    [run] = scan_runs(tmp_path, catalog=load_catalog())
+    assert {s.suite: s.lower_is_better for s in run.scores} == {
+        "plugin_wer": True, "plugin_long": True, "swe_lancer": False,
+    }
+
+
+def test_lower_is_better_suites_match_the_suites_that_record_it():
+    """The list labels the catalog, where there is no result to read."""
+    root = Path(gbench.__file__).parent
+    flag = re.compile(r"higher_is_better[\"']?\]?\s*[:=]\s*False")
+    recorded = {
+        path.stem
+        for folder in ("runners/eval_suites", "third_party/eval_suites")
+        for path in (root / folder).glob("*.py")
+        if flag.search(path.read_text(encoding="utf-8"))
+    }
+    assert recorded == LOWER_IS_BETTER_SUITES
+    labels = {
+        s["name"]: infer_suite_metric(s) for s in load_catalog()["suites"]
+    }
+    assert {
+        name for name, label in labels.items() if "\u2193" in label
+    } == LOWER_IS_BETTER_SUITES
 
 
 def test_endpoint_store_roundtrip_and_probe(tmp_path, monkeypatch):

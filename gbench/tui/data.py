@@ -56,25 +56,20 @@ SHORT_PILLARS: Dict[str, str] = {
     "AUDIO & SPEECH UNDERSTANDING": "Audio",
 }
 
-_LOWER_IS_BETTER_RE = re.compile(
-    r"↓|\bms\b|\bwer\b|\bcer\b|\bppl\b|\bbpb\b|perplexity|"
-    r"bits per byte|\basr\b|attack success|violation|error rate",
-    re.IGNORECASE,
+#: Suites that save `higher_is_better: false`. The catalog has no result to
+#: read, so their label is chosen here; a saved score brings its own flag.
+LOWER_IS_BETTER_SUITES = frozenset(
+    {
+        "fleurs_asr",
+        "librispeech_asr",
+        "long_context_ppl",
+        "paloma",
+        "wikitext",
+    }
 )
-
-_LOWER_IS_BETTER_SUITE_RE = re.compile(
-    r"wer|cer|librispeech|common_voice|fleurs_asr|whisper|"
-    r"perplexity|bpb|wikitext|c4_ppl|injecagent|strongreject|"
-    r"harmbench|wildguard|cyberseceval|xstest|asr",
-    re.IGNORECASE,
-)
-
 
 _RE_WER = re.compile(r"\bwer\b|word error rate")
 _RE_CER = re.compile(r"\bcer\b|character error rate")
-_RE_PPL = re.compile(r"\bperplexity\b|bits per byte|\bbpb\b")
-_RE_ASR = re.compile(r"attack success rate|\basr\b")
-_RE_VIOLATION = re.compile(r"\bviolation\b")
 _RE_PASSK = re.compile(r"\bpass@\w+")
 _RE_BLEU = re.compile(r"\bcider\b|\bbleu\b|\bchrf\b")
 _RE_TEDS = re.compile(r"\bteds\b|edit distance")
@@ -97,18 +92,16 @@ def infer_suite_metric(suite: Mapping[str, Any]) -> str:
     """Derive a concise canonical metric label from `canonical_sync.method`."""
     cs = suite.get("canonical_sync") or {}
     method = str(cs.get("method") or "").lower()
-    has_wer = bool(_RE_WER.search(method))
-    has_cer = bool(_RE_CER.search(method))
-    if has_wer and has_cer:
-        return "WER / CER ↓"
-    if has_wer:
-        return "WER ↓"
-    if _RE_PPL.search(method):
+    # Only for these suites: others name an error rate beside a score where
+    # higher is better (HarmBench's defense rate is 100 - ASR).
+    if str(suite.get("name") or "").lower() in LOWER_IS_BETTER_SUITES:
+        has_wer = bool(_RE_WER.search(method))
+        has_cer = bool(_RE_CER.search(method))
+        if has_wer and has_cer:
+            return "WER / CER ↓"
+        if has_wer:
+            return "WER ↓"
         return "PPL / BPB ↓"
-    if _RE_ASR.search(method):
-        return "ASR ↓"
-    if _RE_VIOLATION.search(method):
-        return "violation ↓"
     if _RE_PASSK.search(method):
         return "pass@k %"
     if _RE_BLEU.search(method):
@@ -136,51 +129,34 @@ def infer_suite_metric(suite: Mapping[str, Any]) -> str:
     return "score %"
 
 
-def is_lower_is_better_metric(
-    metric_label: str, suite_name: str = ""
-) -> bool:
-    """Return True when lower numeric values indicate better performance."""
-    if _LOWER_IS_BETTER_RE.search(metric_label or ""):
-        return True
-    base = (suite_name or "").split(":", 1)[0]
-    if base and _LOWER_IS_BETTER_SUITE_RE.search(base):
-        return True
-    return False
-
-
 def _suite_metric_map(
     catalog: Optional[Mapping[str, Any]],
-) -> Dict[str, Tuple[str, bool]]:
+) -> Dict[str, str]:
     if not catalog:
         return {}
-    out: Dict[str, Tuple[str, bool]] = {}
+    out: Dict[str, str] = {}
     for suite in catalog.get("suites") or []:
         if not isinstance(suite, Mapping):
             continue
         name = str(suite.get("name") or "").strip().lower()
         if not name:
             continue
-        label = infer_suite_metric(suite)
-        out[name] = (label, is_lower_is_better_metric(label, name))
+        out[name] = infer_suite_metric(suite)
     return out
 
 
 def _apply_suite_metric(
     score: SuiteScore,
-    suite_metrics: Mapping[str, Tuple[str, bool]],
+    suite_metrics: Mapping[str, str],
 ) -> SuiteScore:
     if score.metric_label in ("tok/s", "ms", "pass %"):
         score.lower_is_better = score.metric_label == "ms"
         return score
     base = score.suite.strip().lower().split(":", 1)[0]
-    if base in suite_metrics:
-        label, lib = suite_metrics[base]
-        score.metric_label = label
-        score.lower_is_better = lib
-    else:
-        score.lower_is_better = is_lower_is_better_metric(
-            score.metric_label, score.suite
-        )
+    score.metric_label = suite_metrics.get(base, score.metric_label)
+    # A failed result may not have recorded the direction.
+    if base in LOWER_IS_BETTER_SUITES:
+        score.lower_is_better = True
     return score
 
 
@@ -337,6 +313,9 @@ def _scores_from_csv(csv_path: Path) -> List[SuiteScore]:
                         status=(row.get("Status") or "unknown").strip(),
                         score=_to_float(row.get("Accuracy (%)")),
                         metric_label="accuracy %",
+                        lower_is_better=(
+                            "lower=better" in (row.get("Metric") or "")
+                        ),
                         questions=_to_int(row.get("Questions")),
                         correct=_to_int(row.get("Correct")),
                         duration_s=_to_float(row.get("Duration (s)")),
@@ -370,6 +349,9 @@ def _scores_from_summary(summary: Dict[str, Any]) -> List[SuiteScore]:
                     status=str(entry.get("status") or "success"),
                     score=_to_float(entry.get("accuracy")),
                     metric_label="accuracy %",
+                    # As in the CLI and the web UI: higher is better unless
+                    # the result says otherwise.
+                    lower_is_better=entry.get("higher_is_better") is False,
                     questions=_to_int(entry.get("total_questions")),
                     correct=_to_int(entry.get("correct_answers")),
                     duration_s=_to_float(entry.get("duration_s")),
@@ -475,6 +457,7 @@ def _scores_from_summary(summary: Dict[str, Any]) -> List[SuiteScore]:
                 status=str(fail.get("status") or "error"),
                 score=_to_float(fail.get("accuracy")),
                 metric_label="accuracy %",
+                lower_is_better=fail.get("higher_is_better") is False,
                 questions=_to_int(fail.get("total_questions")),
                 correct=_to_int(fail.get("correct_answers")),
                 duration_s=_to_float(fail.get("duration_s")),
@@ -568,7 +551,7 @@ def load_run(
     run_dir: Path,
     *,
     catalog: Optional[Mapping[str, Any]] = None,
-    suite_metrics: Optional[Mapping[str, Tuple[str, bool]]] = None,
+    suite_metrics: Optional[Mapping[str, str]] = None,
 ) -> RunRecord:
     """Parse a single gbench run directory into a `RunRecord`."""
     metadata = _read_json(run_dir / "metadata.json")
@@ -823,13 +806,13 @@ def compare_runs(runs: Sequence[RunRecord]) -> List[ComparisonRow]:
             if key not in per_key_scores:
                 order.append(key)
                 pillars[key] = item.pillar
-                lower_flags[key] = item.lower_is_better or (
-                    is_lower_is_better_metric(item.metric_label, item.suite)
-                )
+                lower_flags[key] = item.lower_is_better
                 per_key_scores[key] = {}
                 per_key_statuses[key] = {}
-            elif not pillars[key] and item.pillar:
-                pillars[key] = item.pillar
+            else:
+                lower_flags[key] = lower_flags[key] or item.lower_is_better
+                if not pillars[key] and item.pillar:
+                    pillars[key] = item.pillar
             per_key_scores[key][run.run_id] = item.score
             per_key_statuses[key][run.run_id] = item.status
 

@@ -315,7 +315,7 @@ async def test_multimodel_comparison_and_lower_is_better_metrics(
         "pillars": [],
         "suites": [
             {
-                "name": "librispeech_wer",
+                "name": "librispeech_asr",
                 "pillar": "AUDIO & SPEECH UNDERSTANDING",
                 "canonical_sync": {"method": "Word Error Rate (WER)"},
             },
@@ -327,7 +327,7 @@ async def test_multimodel_comparison_and_lower_is_better_metrics(
         ],
         "pt_suites": [],
         "safety_suites": [],
-        "audio_suites": ["librispeech_wer"],
+        "audio_suites": ["librispeech_asr"],
         "golden_tasks": [],
         "total_suites_count": 2,
     }
@@ -336,8 +336,8 @@ async def test_multimodel_comparison_and_lower_is_better_metrics(
         (
             "12-21-100000",
             [
-                ("librispeech_wer", "model-x", 12.0),
-                ("librispeech_wer", "model-y", 8.0),
+                ("librispeech_asr", "model-x", 12.0),
+                ("librispeech_asr", "model-y", 8.0),
                 ("gsm8k", "model-x", 70.0),
                 ("gsm8k", "model-y", 82.0),
             ],
@@ -345,8 +345,8 @@ async def test_multimodel_comparison_and_lower_is_better_metrics(
         (
             "12-21-110000",
             [
-                ("librispeech_wer", "model-x", 7.0),
-                ("librispeech_wer", "model-y", 14.0),
+                ("librispeech_asr", "model-x", 7.0),
+                ("librispeech_asr", "model-y", 14.0),
                 ("gsm8k", "model-x", 75.0),
                 ("gsm8k", "model-y", 80.0),
             ],
@@ -371,6 +371,12 @@ async def test_multimodel_comparison_and_lower_is_better_metrics(
                             "format": "remote",
                             "status": "success",
                             "accuracy": val,
+                            # Only the word error rate records a direction.
+                            **(
+                                {"higher_is_better": False}
+                                if suite == "librispeech_asr"
+                                else {}
+                            ),
                         }
                         for suite, mdl, val in scores
                     ],
@@ -385,8 +391,8 @@ async def test_multimodel_comparison_and_lower_is_better_metrics(
     # 2 suites x 2 models = 4 distinct rows (no clobbering)
     assert len(comp) == 4
     by_key = {(r.suite, r.model): r for r in comp}
-    wer_x = by_key[("librispeech_wer", "model-x")]
-    wer_y = by_key[("librispeech_wer", "model-y")]
+    wer_x = by_key[("librispeech_asr", "model-x")]
+    wer_y = by_key[("librispeech_asr", "model-y")]
     assert wer_x.lower_is_better is True
     assert wer_x.metric_label == "WER ↓"
     assert wer_x.delta == -5.0
