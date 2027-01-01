@@ -266,6 +266,10 @@ class DashboardPane(Widget):
                             f"  ({item.correct}/{item.questions})",
                             style=Style(color=muted),
                         )
+                    elif item.config:
+                        out.append(
+                            f"  ({item.config})", style=Style(color=muted)
+                        )
                     out.append("\n")
                 elif item.error:
                     out.append(

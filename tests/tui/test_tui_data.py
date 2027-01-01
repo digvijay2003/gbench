@@ -16,14 +16,20 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
+import gbench
 from gbench.tui.data import (
+    LOWER_IS_BETTER_SUITES,
     EndpointEntry,
     EndpointStore,
     compare_runs,
     delete_run,
+    infer_suite_metric,
     load_catalog,
     load_suite_traces,
     probe_endpoint,
@@ -146,6 +152,100 @@ def test_scan_runs_parses_eval_and_golden_and_compares(tmp_path):
     assert by_suite["gsm8k"].delta == 3.5
     assert by_suite["mmlu"].delta is None
     assert by_suite["mmlu"].statuses["run-b"] == "error"
+
+
+def _eval_record(suite: str, score: float, **fields) -> dict:
+    return {
+        "benchmark_type": "eval",
+        "eval_name": suite,
+        "model_short": "m",
+        "format": "remote",
+        "status": "success",
+        "accuracy": score,
+        **fields,
+    }
+
+
+def _compare_two(root: Path, first: list, second: list) -> dict:
+    for name, models in (("run-1", first), ("run-2", second)):
+        _write_run(root, name, {"models": models})
+    runs = sorted(
+        scan_runs(root, catalog=load_catalog()), key=lambda r: r.run_id
+    )
+    return {row.suite: row for row in compare_runs(runs)}
+
+
+# These match "wer", "cer" or "asr", or name an error rate in their method,
+# but their saved score is an accuracy, a pass rate or a defense rate.
+@pytest.mark.parametrize("suite", [
+    "agent_dojo", "cimemories", "cyberseceval", "harmbench",
+    "imo_answer_bench", "injecagent", "lambada_openai", "mm_safetybench",
+    "strongreject", "swe_lancer", "wildguard", "xstest",
+])
+def test_a_higher_score_is_better_unless_the_result_says_otherwise(
+    suite, tmp_path
+):
+    row = _compare_two(
+        tmp_path, [_eval_record(suite, 40.0)], [_eval_record(suite, 60.0)]
+    )[suite]
+    assert row.delta == 20.0
+    assert row.lower_is_better is False
+    assert "\u2193" not in row.metric_label
+
+
+@pytest.mark.parametrize("suite", sorted(LOWER_IS_BETTER_SUITES))
+def test_lower_is_better_suites_keep_their_direction(suite, tmp_path):
+    row = _compare_two(
+        tmp_path,
+        [_eval_record(suite, 2.0, higher_is_better=False)],
+        [_eval_record(suite, 1.5, higher_is_better=False)],
+    )[suite]
+    assert row.delta == -0.5
+    assert row.lower_is_better is True
+    # Not a percentage label: the dashboard averages those as accuracies.
+    assert row.metric_label.endswith("\u2193") and "%" not in row.metric_label
+
+
+def test_a_suite_outside_the_catalog_keeps_its_recorded_direction(tmp_path):
+    lower = _eval_record("my_plugin", 3.0, higher_is_better=False)
+    failed = _eval_record("my_plugin", None, status="error")
+    assert _compare_two(tmp_path / "a", [lower], [lower])[
+        "my_plugin"].lower_is_better is True
+    # A failed run records no direction; the other run's still counts.
+    assert _compare_two(tmp_path / "b", [failed], [lower])[
+        "my_plugin"].lower_is_better is True
+
+
+def test_eval_summary_csv_direction_is_read_without_a_summary(tmp_path):
+    _write_run(tmp_path, "run-1", {}, csv_text=(
+        "Model,Eval Suite,Subcategory,Accuracy (%),Status,Metric\n"
+        "m,plugin_wer,OVERALL,4.2,success,wer (lower=better)\n"
+        "m,plugin_long,OVERALL,1.2,success,lower=better\n"
+        "m,swe_lancer,OVERALL,40,success,accuracy_pct (higher=better)\n"
+    ))
+    [run] = scan_runs(tmp_path, catalog=load_catalog())
+    assert {s.suite: s.lower_is_better for s in run.scores} == {
+        "plugin_wer": True, "plugin_long": True, "swe_lancer": False,
+    }
+
+
+def test_lower_is_better_suites_match_the_suites_that_record_it():
+    """The list labels the catalog, where there is no result to read."""
+    root = Path(gbench.__file__).parent
+    flag = re.compile(r"higher_is_better[\"']?\]?\s*[:=]\s*False")
+    recorded = {
+        path.stem
+        for folder in ("runners/eval_suites", "third_party/eval_suites")
+        for path in (root / folder).glob("*.py")
+        if flag.search(path.read_text(encoding="utf-8"))
+    }
+    assert recorded == LOWER_IS_BETTER_SUITES
+    labels = {
+        s["name"]: infer_suite_metric(s) for s in load_catalog()["suites"]
+    }
+    assert {
+        name for name, label in labels.items() if "\u2193" in label
+    } == LOWER_IS_BETTER_SUITES
 
 
 def test_endpoint_store_roundtrip_and_probe(tmp_path, monkeypatch):
@@ -329,6 +429,153 @@ def test_scan_runs_parses_serving_metrics_and_normalizes_modes(tmp_path):
         raise AssertionError("expected ValueError on traversal")
     except ValueError:
         pass
+
+
+def _perf_record(btype: str, **fields) -> dict:
+    return {
+        "benchmark_type": btype,
+        "model_short": "m",
+        "format": "hf",
+        "status": "completed",
+        **fields,
+    }
+
+
+def _serving(batch, tok_s: float, ttft: float, **fields) -> dict:
+    return _perf_record(
+        **{"btype": "serving", **fields},
+        batch_size=batch,
+        output_throughput_mean=tok_s,
+        output_token_throughput=tok_s,
+        median_ttft_ms=ttft,
+    )
+
+
+def _throughput(tok_s: float, length=128, **fields) -> dict:
+    return _perf_record(
+        **{"btype": "throughput", **fields},
+        batch_size="N/A",
+        input_length=length,
+        output_length=512,
+        output_tokens_per_second_mean=tok_s,
+    )
+
+
+def _compare_perf(root: Path, first: list, second: list) -> dict:
+    for name, models in (("run-1", first), ("run-2", second)):
+        _write_run(root, name, {"models": models})
+    runs = sorted(scan_runs(root), key=lambda r: r.run_id)
+    rows = compare_runs(runs)
+    by_label = {row.label: row.delta for row in rows}
+    assert len(by_label) == len(rows)
+    return by_label
+
+
+def test_serving_runs_are_compared_batch_by_batch(tmp_path):
+    """Only the last batch size was compared, and the others were dropped."""
+    first = [_serving(1, 100.0, 50.0), _serving(8, 700.0, 80.0),
+             _serving(32, 1500.0, 300.0)]
+    # Listed in another order, without batch 8 and with a new batch size.
+    second = [_serving(64, 1900.0, 700.0), _serving(32, 1600.0, 290.0),
+              _serving(1, 50.0, 100.0)]
+    assert _compare_perf(tmp_path, first, second) == {
+        "serving:throughput (batch 1)": -50.0,
+        "serving:ttft_p50 (batch 1)": 50.0,
+        "serving:throughput (batch 8)": None,
+        "serving:ttft_p50 (batch 8)": None,
+        "serving:throughput (batch 32)": 100.0,
+        "serving:ttft_p50 (batch 32)": -10.0,
+        "serving:throughput (batch 64)": None,
+        "serving:ttft_p50 (batch 64)": None,
+    }
+
+
+def test_offline_throughput_is_shown_length_by_length(tmp_path):
+    first = [_throughput(5000.0), _throughput(900.0, 8192)]
+    second = [_throughput(2500.0), _throughput(950.0, 8192)]
+    assert _compare_perf(tmp_path, first, second) == {
+        "throughput:throughput (in128 / out512)": -2500.0,
+        "throughput:throughput (in8192 / out512)": 50.0,
+    }
+    run = scan_runs(tmp_path)[0]
+    assert {s.metric_label for s in run.scores} == {"tok/s"}
+    assert run.mode == "perf"
+
+
+def test_one_iteration_throughput_has_no_mean_field(tmp_path):
+    record = _throughput(0.0)
+    del record["output_tokens_per_second_mean"]
+    record["output_tokens_per_second"] = 42.0
+    _write_run(tmp_path, "run-1", {"models": [record]})
+    [score] = scan_runs(tmp_path)[0].scores
+    assert (score.score, score.config) == (42.0, "in128 / out512")
+
+
+def test_multimodal_and_campaign_results_keep_their_own_rows(tmp_path):
+    """A multimodal length is the nominal one: the measured one can differ."""
+    image = {"btype": "throughput_multimodal", "input_length_nominal": 128}
+    first = [
+        _serving(1, 10.0, 5.0, campaign="mixed"),
+        _serving(1, 20.0, 6.0, campaign="mixed", btype="serving_multimodal"),
+        _throughput(30.0, campaign="mixed"),
+        _throughput(40.0, 1152, campaign="mixed", **image),
+    ]
+    second = [
+        _serving(1, 11.0, 5.0, campaign="mixed"),
+        _serving(1, 22.0, 6.0, campaign="mixed", btype="serving_multimodal"),
+        _throughput(33.0, campaign="mixed"),
+        _throughput(44.0, 1160, campaign="mixed", **image),
+    ]
+    deltas = _compare_perf(tmp_path, first, second)
+    assert {k: v for k, v in deltas.items() if "ttft" not in k} == {
+        "mixed:throughput (batch 1)": 1.0,
+        "mixed serving_multimodal:throughput (batch 1)": 2.0,
+        "mixed throughput:throughput (in128 / out512)": 3.0,
+        "mixed throughput_multimodal:throughput (in128 / out512)": 4.0,
+    }
+
+
+def test_averaged_serving_latencies_are_read(tmp_path):
+    """Serving without raw samples saves the latencies as *_mean only."""
+    record = _serving(1, 10.0, 0.0)
+    del record["median_ttft_ms"]
+    record.update(median_ttft_ms_mean=51.0, median_tpot_ms_mean=7.0)
+    _write_run(tmp_path, "run-1", {"models": [record]})
+    scores = {s.suite: s.score for s in scan_runs(tmp_path)[0].scores}
+    assert scores == {
+        "serving:throughput": 10.0,
+        "serving:ttft_p50": 51.0,
+        "serving:tpot_p50": 7.0,
+    }
+
+
+def test_speed_results_are_labelled_in_markdown_and_not_rerun_as_evals(
+    tmp_path,
+):
+    from gbench.tui.data import (
+        format_compare_markdown,
+        format_run_markdown,
+        spec_dict_from_run,
+    )
+
+    evals = {
+        "benchmark_type": "eval", "eval_name": "gsm8k", "model_short": "m",
+        "format": "hf", "status": "success", "accuracy": 80.0,
+    }
+    models = [evals, _serving(8, 700.0, 80.0), _throughput(5000.0)]
+    for name in ("run-1", "run-2"):
+        _write_run(
+            tmp_path, name, {"models": models}, metadata={"mode": "evals"}
+        )
+    runs = scan_runs(tmp_path)
+    labels = ("| `gsm8k` |", "| `serving:throughput (batch 8)` |",
+              "| `throughput:throughput (in128 / out512)` |")
+    for text in (
+        format_run_markdown(runs[0]),
+        format_compare_markdown(runs, compare_runs(runs)),
+    ):
+        assert all(label in text for label in labels)
+    assert spec_dict_from_run(runs[0])["evals"] == ["gsm8k"]
 
 
 def test_parse_preflight_output_guidance_and_docker_builds(

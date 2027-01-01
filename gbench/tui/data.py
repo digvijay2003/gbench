@@ -56,25 +56,20 @@ SHORT_PILLARS: Dict[str, str] = {
     "AUDIO & SPEECH UNDERSTANDING": "Audio",
 }
 
-_LOWER_IS_BETTER_RE = re.compile(
-    r"↓|\bms\b|\bwer\b|\bcer\b|\bppl\b|\bbpb\b|perplexity|"
-    r"bits per byte|\basr\b|attack success|violation|error rate",
-    re.IGNORECASE,
+#: Suites that save `higher_is_better: false`. The catalog has no result to
+#: read, so their label is chosen here; a saved score brings its own flag.
+LOWER_IS_BETTER_SUITES = frozenset(
+    {
+        "fleurs_asr",
+        "librispeech_asr",
+        "long_context_ppl",
+        "paloma",
+        "wikitext",
+    }
 )
-
-_LOWER_IS_BETTER_SUITE_RE = re.compile(
-    r"wer|cer|librispeech|common_voice|fleurs_asr|whisper|"
-    r"perplexity|bpb|wikitext|c4_ppl|injecagent|strongreject|"
-    r"harmbench|wildguard|cyberseceval|xstest|asr",
-    re.IGNORECASE,
-)
-
 
 _RE_WER = re.compile(r"\bwer\b|word error rate")
 _RE_CER = re.compile(r"\bcer\b|character error rate")
-_RE_PPL = re.compile(r"\bperplexity\b|bits per byte|\bbpb\b")
-_RE_ASR = re.compile(r"attack success rate|\basr\b")
-_RE_VIOLATION = re.compile(r"\bviolation\b")
 _RE_PASSK = re.compile(r"\bpass@\w+")
 _RE_BLEU = re.compile(r"\bcider\b|\bbleu\b|\bchrf\b")
 _RE_TEDS = re.compile(r"\bteds\b|edit distance")
@@ -97,18 +92,16 @@ def infer_suite_metric(suite: Mapping[str, Any]) -> str:
     """Derive a concise canonical metric label from `canonical_sync.method`."""
     cs = suite.get("canonical_sync") or {}
     method = str(cs.get("method") or "").lower()
-    has_wer = bool(_RE_WER.search(method))
-    has_cer = bool(_RE_CER.search(method))
-    if has_wer and has_cer:
-        return "WER / CER ↓"
-    if has_wer:
-        return "WER ↓"
-    if _RE_PPL.search(method):
+    # Only for these suites: others name an error rate beside a score where
+    # higher is better (HarmBench's defense rate is 100 - ASR).
+    if str(suite.get("name") or "").lower() in LOWER_IS_BETTER_SUITES:
+        has_wer = bool(_RE_WER.search(method))
+        has_cer = bool(_RE_CER.search(method))
+        if has_wer and has_cer:
+            return "WER / CER ↓"
+        if has_wer:
+            return "WER ↓"
         return "PPL / BPB ↓"
-    if _RE_ASR.search(method):
-        return "ASR ↓"
-    if _RE_VIOLATION.search(method):
-        return "violation ↓"
     if _RE_PASSK.search(method):
         return "pass@k %"
     if _RE_BLEU.search(method):
@@ -136,52 +129,39 @@ def infer_suite_metric(suite: Mapping[str, Any]) -> str:
     return "score %"
 
 
-def is_lower_is_better_metric(
-    metric_label: str, suite_name: str = ""
-) -> bool:
-    """Return True when lower numeric values indicate better performance."""
-    if _LOWER_IS_BETTER_RE.search(metric_label or ""):
-        return True
-    base = (suite_name or "").split(":", 1)[0]
-    if base and _LOWER_IS_BETTER_SUITE_RE.search(base):
-        return True
-    return False
-
-
 def _suite_metric_map(
     catalog: Optional[Mapping[str, Any]],
-) -> Dict[str, Tuple[str, bool]]:
+) -> Dict[str, str]:
     if not catalog:
         return {}
-    out: Dict[str, Tuple[str, bool]] = {}
+    out: Dict[str, str] = {}
     for suite in catalog.get("suites") or []:
         if not isinstance(suite, Mapping):
             continue
         name = str(suite.get("name") or "").strip().lower()
         if not name:
             continue
-        label = infer_suite_metric(suite)
-        out[name] = (label, is_lower_is_better_metric(label, name))
+        out[name] = infer_suite_metric(suite)
     return out
 
 
 def _apply_suite_metric(
     score: SuiteScore,
-    suite_metrics: Mapping[str, Tuple[str, bool]],
+    suite_metrics: Mapping[str, str],
 ) -> SuiteScore:
     if score.metric_label in ("tok/s", "ms", "pass %"):
         score.lower_is_better = score.metric_label == "ms"
         return score
     base = score.suite.strip().lower().split(":", 1)[0]
-    if base in suite_metrics:
-        label, lib = suite_metrics[base]
-        score.metric_label = label
-        score.lower_is_better = lib
-    else:
-        score.lower_is_better = is_lower_is_better_metric(
-            score.metric_label, score.suite
-        )
+    score.metric_label = suite_metrics.get(base, score.metric_label)
+    # A failed result may not have recorded the direction.
+    if base in LOWER_IS_BETTER_SUITES:
+        score.lower_is_better = True
     return score
+
+
+def _row_label(suite: str, config: str) -> str:
+    return f"{suite} ({config})" if config else suite
 
 
 @dataclass
@@ -200,6 +180,13 @@ class SuiteScore:
     correct: Optional[int] = None
     duration_s: Optional[float] = None
     error: Optional[str] = None
+    #: The speed configuration measured: "batch 8" or "in128 / out512".
+    config: str = ""
+
+    @property
+    def label(self) -> str:
+        """The suite, with its configuration when it has one."""
+        return _row_label(self.suite, self.config)
 
 
 @dataclass
@@ -233,6 +220,12 @@ class ComparisonRow:
     model: str = ""
     format: str = ""
     lower_is_better: bool = False
+    config: str = ""
+
+    @property
+    def label(self) -> str:
+        """The suite, with its configuration when it has one."""
+        return _row_label(self.suite, self.config)
 
 
 @dataclass
@@ -337,6 +330,9 @@ def _scores_from_csv(csv_path: Path) -> List[SuiteScore]:
                         status=(row.get("Status") or "unknown").strip(),
                         score=_to_float(row.get("Accuracy (%)")),
                         metric_label="accuracy %",
+                        lower_is_better=(
+                            "lower=better" in (row.get("Metric") or "")
+                        ),
                         questions=_to_int(row.get("Questions")),
                         correct=_to_int(row.get("Correct")),
                         duration_s=_to_float(row.get("Duration (s)")),
@@ -346,6 +342,40 @@ def _scores_from_csv(csv_path: Path) -> List[SuiteScore]:
     except OSError:
         return []
     return rows
+
+
+_THROUGHPUT_TYPES = ("throughput", "throughput_multimodal")
+_PERF_TYPES = (
+    "serving",
+    "serving_multimodal",
+    "performance",
+    *_THROUGHPUT_TYPES,
+)
+
+
+def _perf_config(entry: Mapping[str, Any], btype: str) -> str:
+    """What sets this result apart from others of its type, as in Web Compare:
+    serving varies by batch size, offline throughput by its lengths."""
+    if btype in _THROUGHPUT_TYPES:
+        # A multimodal run also records the input length it measured.
+        in_len = entry.get("input_length_nominal", entry.get("input_length"))
+        out_len = entry.get("output_length")
+        if in_len is None and out_len is None:
+            return ""
+        return f"in{in_len or '-'} / out{out_len or '-'}"
+    batch = entry.get("batch_size")
+    return "" if batch in (None, "", "N/A") else f"batch {batch}"
+
+
+def _first_float(
+    entry: Mapping[str, Any], fields: Sequence[str]
+) -> Optional[float]:
+    """The first of `fields` that holds a number."""
+    for name in fields:
+        value = _to_float(entry.get(name))
+        if value is not None:
+            return value
+    return None
 
 
 def _scores_from_summary(summary: Dict[str, Any]) -> List[SuiteScore]:
@@ -370,6 +400,9 @@ def _scores_from_summary(summary: Dict[str, Any]) -> List[SuiteScore]:
                     status=str(entry.get("status") or "success"),
                     score=_to_float(entry.get("accuracy")),
                     metric_label="accuracy %",
+                    # As in the CLI and the web UI: higher is better unless
+                    # the result says otherwise.
+                    lower_is_better=entry.get("higher_is_better") is False,
                     questions=_to_int(entry.get("total_questions")),
                     correct=_to_int(entry.get("correct_answers")),
                     duration_s=_to_float(entry.get("duration_s")),
@@ -396,18 +429,32 @@ def _scores_from_summary(summary: Dict[str, Any]) -> List[SuiteScore]:
                 )
             )
         elif (
-            btype in ("serving", "throughput", "performance")
+            btype in _PERF_TYPES
             or "output_throughput" in entry
             or "throughput_tok_s" in entry
             or "ttft_p50_ms" in entry
             or "mean_ttft_ms" in entry
         ):
-            prefix = str(entry.get("campaign") or btype or "serving")
+            prefix = btype or "serving"
+            if entry.get("campaign"):
+                # One campaign can run several benchmark types.
+                prefix = (
+                    str(entry["campaign"])
+                    if prefix == "serving"
+                    else f"{entry['campaign']} {prefix}"
+                )
+            config = _perf_config(entry, btype)
             status = str(entry.get("status") or "success")
-            tps = _to_float(
-                entry.get("output_throughput")
-                or entry.get("output_token_throughput")
-                or entry.get("throughput_tok_s")
+            tps = _first_float(
+                entry,
+                (
+                    "output_throughput_mean",
+                    "output_throughput",
+                    "output_token_throughput",
+                    "throughput_tok_s",
+                    "output_tokens_per_second_mean",
+                    "output_tokens_per_second",
+                ),
             )
             if tps is not None:
                 scores.append(
@@ -419,27 +466,34 @@ def _scores_from_summary(summary: Dict[str, Any]) -> List[SuiteScore]:
                         status=status,
                         score=tps,
                         metric_label="tok/s",
+                        config=config,
                     )
                 )
             for key_name, field_names in (
                 (
                     "ttft_p50",
-                    ("ttft_p50_ms", "median_ttft_ms", "mean_ttft_ms"),
+                    (
+                        "ttft_p50_ms",
+                        "median_ttft_ms",
+                        "median_ttft_ms_mean",
+                        "mean_ttft_ms",
+                    ),
                 ),
                 (
                     "tpot_p50",
-                    ("tpot_p50_ms", "median_tpot_ms", "mean_tpot_ms"),
+                    (
+                        "tpot_p50_ms",
+                        "median_tpot_ms",
+                        "median_tpot_ms_mean",
+                        "mean_tpot_ms",
+                    ),
                 ),
                 (
                     "e2el_p50",
                     ("e2el_p50_ms", "median_e2el_ms", "mean_e2el_ms"),
                 ),
             ):
-                val = None
-                for fname in field_names:
-                    val = _to_float(entry.get(fname))
-                    if val is not None:
-                        break
+                val = _first_float(entry, field_names)
                 if val is not None:
                     scores.append(
                         SuiteScore(
@@ -450,6 +504,7 @@ def _scores_from_summary(summary: Dict[str, Any]) -> List[SuiteScore]:
                             status=status,
                             score=val,
                             metric_label="ms",
+                            config=config,
                         )
                     )
 
@@ -475,6 +530,7 @@ def _scores_from_summary(summary: Dict[str, Any]) -> List[SuiteScore]:
                 status=str(fail.get("status") or "error"),
                 score=_to_float(fail.get("accuracy")),
                 metric_label="accuracy %",
+                lower_is_better=fail.get("higher_is_better") is False,
                 questions=_to_int(fail.get("total_questions")),
                 correct=_to_int(fail.get("correct_answers")),
                 duration_s=_to_float(fail.get("duration_s")),
@@ -568,7 +624,7 @@ def load_run(
     run_dir: Path,
     *,
     catalog: Optional[Mapping[str, Any]] = None,
-    suite_metrics: Optional[Mapping[str, Tuple[str, bool]]] = None,
+    suite_metrics: Optional[Mapping[str, str]] = None,
 ) -> RunRecord:
     """Parse a single gbench run directory into a `RunRecord`."""
     metadata = _read_json(run_dir / "metadata.json")
@@ -786,56 +842,66 @@ def compare_runs(runs: Sequence[RunRecord]) -> List[ComparisonRow]:
 
     When a suite appears more than once within any single run (multi-model or
     multi-format runs), rows are keyed by `(suite, model, format, metric)` so
-    earlier models are never overwritten.
+    earlier models are never overwritten. Speed results are also keyed by their
+    configuration, so each batch size or length pair keeps its own row.
     """
     if not runs:
         return []
 
-    ambiguous_suites: set[Tuple[str, str]] = set()
+    ambiguous_suites: set[Tuple[str, str, str]] = set()
     for run in runs:
-        counts: Dict[Tuple[str, str], int] = {}
+        counts: Dict[Tuple[str, str, str], int] = {}
         for item in run.scores:
-            sk = (item.suite.lower(), item.metric_label)
+            sk = (item.suite.lower(), item.metric_label, item.config)
             counts[sk] = counts.get(sk, 0) + 1
             if counts[sk] > 1:
                 ambiguous_suites.add(sk)
 
-    order: List[Tuple[str, str, str, str]] = []
-    pillars: Dict[Tuple[str, str, str, str], str] = {}
-    lower_flags: Dict[Tuple[str, str, str, str], bool] = {}
+    order: List[Tuple[str, str, str, str, str]] = []
+    pillars: Dict[Tuple[str, str, str, str, str], str] = {}
+    lower_flags: Dict[Tuple[str, str, str, str, str], bool] = {}
     per_key_scores: Dict[
-        Tuple[str, str, str, str], Dict[str, Optional[float]]
+        Tuple[str, str, str, str, str], Dict[str, Optional[float]]
     ] = {}
-    per_key_statuses: Dict[Tuple[str, str, str, str], Dict[str, str]] = {}
+    per_key_statuses: Dict[
+        Tuple[str, str, str, str, str], Dict[str, str]
+    ] = {}
 
     for run in runs:
         for item in run.scores:
-            sk = (item.suite.lower(), item.metric_label)
+            sk = (item.suite.lower(), item.metric_label, item.config)
             if sk in ambiguous_suites:
-                key: Tuple[str, str, str, str] = (
+                key: Tuple[str, str, str, str, str] = (
                     item.suite.lower(),
                     item.model,
                     item.format,
                     item.metric_label,
+                    item.config,
                 )
             else:
-                key = (item.suite.lower(), "", "", item.metric_label)
+                key = (
+                    item.suite.lower(),
+                    "",
+                    "",
+                    item.metric_label,
+                    item.config,
+                )
             if key not in per_key_scores:
                 order.append(key)
                 pillars[key] = item.pillar
-                lower_flags[key] = item.lower_is_better or (
-                    is_lower_is_better_metric(item.metric_label, item.suite)
-                )
+                lower_flags[key] = item.lower_is_better
                 per_key_scores[key] = {}
                 per_key_statuses[key] = {}
-            elif not pillars[key] and item.pillar:
-                pillars[key] = item.pillar
+            else:
+                lower_flags[key] = lower_flags[key] or item.lower_is_better
+                if not pillars[key] and item.pillar:
+                    pillars[key] = item.pillar
             per_key_scores[key][run.run_id] = item.score
             per_key_statuses[key][run.run_id] = item.status
 
     rows: List[ComparisonRow] = []
     for key in order:
-        suite_key, model_key, fmt_key, metric_label = key
+        suite_key, model_key, fmt_key, metric_label, config = key
         scores_map = {
             r.run_id: per_key_scores[key].get(r.run_id) for r in runs
         }
@@ -859,6 +925,7 @@ def compare_runs(runs: Sequence[RunRecord]) -> List[ComparisonRow]:
                 model=model_key,
                 format=fmt_key,
                 lower_is_better=lower_flags[key],
+                config=config,
             )
         )
     return rows
@@ -1200,7 +1267,7 @@ def spec_dict_from_run(run: RunRecord) -> Dict[str, Any]:
         suites = [
             s.suite
             for s in run.scores
-            if s.suite and not s.suite.startswith("serving:")
+            if s.suite and s.pillar != "PERFORMANCE"
         ]
         if suites:
             out["evals"] = list(dict.fromkeys(suites))
@@ -1237,7 +1304,7 @@ def format_run_markdown(run: RunRecord) -> str:
         )
         dur = f"{item.duration_s:.1f}" if item.duration_s is not None else "-"
         lines.append(
-            f"| `{item.suite}` | {item.model or '-'} | {score_s} | "
+            f"| `{item.label}` | {item.model or '-'} | {score_s} | "
             f"{qn} | {item.status} | {dur} |"
         )
     return "\n".join(lines) + "\n"
@@ -1274,7 +1341,7 @@ def format_compare_markdown(
         "| " + " | ".join(align) + " |",
     ]
     for row in rows:
-        cells = [f"`{row.suite}`"]
+        cells = [f"`{row.label}`"]
         if has_models:
             m_label = (
                 f"{row.model} ({row.format})"
