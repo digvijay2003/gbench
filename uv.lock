@@ -2006,6 +2006,10 @@ omnidocbench = [
     { name = "pylatexenc" },
     { name = "rapidfuzz" },
 ]
+tui = [
+    { name = "rich" },
+    { name = "textual" },
+]
 web = [
     { name = "fastapi" },
     { name = "google-cloud-storage" },
@@ -2071,6 +2075,7 @@ requires-dist = [
     { name = "rapidfuzz", marker = "extra == 'omnidocbench'" },
     { name = "regex", marker = "extra == 'evals'" },
     { name = "requests" },
+    { name = "rich", marker = "extra == 'tui'" },
     { name = "ruff", marker = "extra == 'dev'" },
     { name = "sacrebleu", marker = "extra == 'evals'", specifier = "==2.6.0" },
     { name = "scikit-learn", marker = "extra == 'evals'" },
@@ -2081,6 +2086,7 @@ requires-dist = [
     { name = "swebench", marker = "extra == 'evals'", specifier = ">=4.1,<5" },
     { name = "syllapy", marker = "extra == 'evals'", specifier = ">=0.8.0" },
     { name = "sympy", marker = "extra == 'evals'" },
+    { name = "textual", marker = "extra == 'tui'", specifier = ">=3.0.0,<9" },
     { name = "tiktoken", marker = "extra == 'evals'" },
     { name = "tqdm" },
     { name = "tree-sitter", marker = "extra == 'evals'", specifier = "==0.21.3" },
@@ -2088,7 +2094,7 @@ requires-dist = [
     { name = "uvicorn", marker = "extra == 'web'" },
     { name = "xlrd", marker = "extra == 'evals'" },
 ]
-provides-extras = ["local", "dev", "evals", "omnidocbench", "web", "mcp"]
+provides-extras = ["local", "dev", "evals", "omnidocbench", "web", "mcp", "tui"]
 
 [[package]]
 name = "genson"

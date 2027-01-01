@@ -125,7 +125,6 @@ EXPLAINED = {
                "apply_chat_template rejects messages=[]"),
     "sentence_transformers": "pulls torch; t_eval and api_bank check for it at run time",
     "tau2": "tau2-bench runs in the local gbench-tau2 image (its own pins)",
-    "rich": "imported by tau_common only inside the gbench-tau2 image",
     "rank_bm25": ("imported by tau_common inside the gbench-tau2 image (tau2's `knowledge`) and "
                   "checked at run time by api_bank for upstream apis/search_engine.py"),
     "harbor": "Harbor 0.20.0 runs in the local gbench-terminal-bench image (its own pins)",
@@ -216,7 +215,7 @@ def _third_party_imports():
 
 
 def test_every_host_side_import_is_declared_or_explained():
-    declared = _declared("evals", "omnidocbench", "web", "mcp")
+    declared = _declared("evals", "omnidocbench", "web", "mcp", "tui")
     missing = {}
     for module, where in _third_party_imports().items():
         dist = _norm(_IMPORT_TO_DIST.get(module, module))
@@ -239,7 +238,7 @@ def test_the_analysis_code_imports_only_base_dependencies():
 
 def test_the_explained_list_has_no_stale_entry():
     imported = _third_party_imports()
-    declared = _declared("evals", "omnidocbench", "web", "mcp")
+    declared = _declared("evals", "omnidocbench", "web", "mcp", "tui")
     for module, reason in EXPLAINED.items():
         assert reason.strip(), module
         assert module in imported, f"{module} is no longer imported: drop it from EXPLAINED"
